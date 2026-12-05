@@ -24,7 +24,8 @@ static size_t format_timestamp(char *out, size_t out_sz)
     gettimeofday(&tv, NULL);
 
     struct tm tm;
-    localtime_r(&tv.tv_sec, &tm);
+    time_t t = (time_t)tv.tv_sec;
+    localtime_r(&t, &tm);
 
     int n = snprintf(out, out_sz,
                      "%02d-%02d %02d:%02d:%02d.%03d ",

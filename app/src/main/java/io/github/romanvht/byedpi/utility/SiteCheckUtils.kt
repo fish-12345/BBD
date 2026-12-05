@@ -24,6 +24,19 @@ class SiteCheckUtils(
         val avgPing: Long
     )
 
+    companion object {
+        // Сколько данных нужно получить, чтобы считать загрузку рабочей.
+        // DPI часто режет поток после первых ~16-20 КБ, поэтому берём 512 КБ.
+        private const val MIN_BYTES = 512L * 1024
+        private const val VIDEO_RANGE_END = 1024L * 1024 - 1
+
+        // Для этих доменов дополнительно проверяем отправку данных (upload).
+        // ТСПУ может "замораживать" соединение после ~16-22 КБ ИСХОДЯЩИХ данных,
+        // а обычный GET столько не отправляет.
+        private val UPLOAD_CHECK_SUFFIXES = listOf("googlevideo.com")
+        private const val UPLOAD_BYTES = 64 * 1024
+    }
+
     suspend fun checkSitesAsync(
         sites: List<String>,
         requestsCount: Int,
@@ -63,6 +76,9 @@ class SiteCheckUtils(
             return@withContext 0 to 0L
         }
 
+        val isVideoChunk = formattedUrl.contains("/videoplayback")
+        val needUpload = UPLOAD_CHECK_SUFFIXES.any { url.host.endsWith(it) }
+        val timeoutMs = (timeout * 1000).toInt()
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(proxyIp, proxyPort))
 
         repeat(requestsCount) { attempt ->
@@ -72,47 +88,71 @@ class SiteCheckUtils(
             val startTime = System.currentTimeMillis()
             try {
                 connection = url.openConnection(proxy) as HttpURLConnection
-                connection.connectTimeout = (timeout * 1000).toInt()
-                connection.readTimeout = (timeout * 1000).toInt()
+                connection.connectTimeout = timeoutMs
+                connection.readTimeout = timeoutMs
                 connection.instanceFollowRedirects = true
                 connection.setRequestProperty("Connection", "close")
 
-                val responseCode = connection.responseCode
-                val endTime = System.currentTimeMillis()
-                
-                val declaredLength = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                    connection.contentLengthLong
-                } else {
-                    connection.contentLength.toLong()
+                if (isVideoChunk) {
+                    // Просим ~1 МБ реального видеопотока, а не пустой корень сайта
+                    connection.setRequestProperty("Range", "bytes=0-$VIDEO_RANGE_END")
                 }
 
+                val responseCode = connection.responseCode
+                val endTime = System.currentTimeMillis()
+
+                val declaredLength =
+                    connection.contentLengthLong
+
+                // Сколько байт нужно прочитать максимум
+                val limit = if (declaredLength > 0) minOf(declaredLength, MIN_BYTES) else MIN_BYTES
+
                 var actualLength = 0L
+                var readFailed = false
+                var reachedEof = false
+
                 try {
                     val inputStream = if (responseCode in 200..399) connection.inputStream else connection.errorStream
                     if (inputStream != null) {
                         val buffer = ByteArray(8192)
-                        var bytesRead: Int
-
-                        val limit = if (declaredLength > 0) declaredLength else 1024L * 1024
-
                         while (actualLength < limit) {
-                            val remaining = limit - actualLength
-                            val toRead = if (remaining > buffer.size) buffer.size else remaining.toInt()
-                            bytesRead = inputStream.read(buffer, 0, toRead)
-                            if (bytesRead == -1) break
-                            actualLength += bytesRead
+                            val toRead = minOf(buffer.size.toLong(), limit - actualLength).toInt()
+                            val n = inputStream.read(buffer, 0, toRead)
+                            if (n == -1) {
+                                reachedEof = true
+                                break
+                            }
+                            actualLength += n
                         }
+                    } else {
+                        reachedEof = true
                     }
                 } catch (_: IOException) {
-                    // Stream reading failed
+                    // Соединение оборвалось посреди передачи: признак блокировки
+                    readFailed = true
                 }
 
-                if (declaredLength <= 0L || actualLength >= declaredLength) {
-                    Log.i("SiteChecker", "Response for $site: $responseCode, Declared: $declaredLength, Actual: $actualLength")
+                val downloadOk = when {
+                    readFailed -> false
+                    // Сервер закрыл поток сам: успех, если пришло всё заявленное
+                    reachedEof -> declaredLength <= 0L || actualLength >= declaredLength
+                    // Цикл завершился по лимиту: нужный минимум данных получен
+                    else -> true
+                }
+
+                // Проверка отправки данных (только для выбранных доменов)
+                val uploadOk = !(downloadOk && needUpload) || uploadCheck(url, proxy, timeoutMs)
+
+                if (downloadOk && uploadOk) {
+                    Log.i("SiteChecker", "OK $site: $responseCode, Declared: $declaredLength, Actual: $actualLength, upload=$needUpload")
                     responseCount++
                     totalPing += (endTime - startTime)
                 } else {
-                    Log.w("SiteChecker", "Block detected for $site, Declared: $declaredLength, Actual: $actualLength")
+                    Log.w(
+                        "SiteChecker",
+                        "Block detected for $site, Declared: $declaredLength, Actual: $actualLength, " +
+                                "readFailed=$readFailed, downloadOk=$downloadOk, uploadOk=$uploadOk"
+                    )
                 }
 
             } catch (e: Exception) {
@@ -124,5 +164,33 @@ class SiteCheckUtils(
 
         val avgPing = if (responseCount > 0) totalPing / responseCount else 0L
         responseCount to avgPing
+    }
+
+    /**
+     * Отправляет POST с UPLOAD_BYTES байт. Любой HTTP-ответ (даже 400/404/405)
+     * означает, что сервер получил данные. Таймаут или обрыв означает,
+     * что исходящий поток режется.
+     */
+    private fun uploadCheck(url: URL, proxy: Proxy, timeoutMs: Int): Boolean {
+        var c: HttpURLConnection? = null
+        return try {
+            c = url.openConnection(proxy) as HttpURLConnection
+            c.connectTimeout = timeoutMs
+            c.readTimeout = timeoutMs
+            c.requestMethod = "POST"
+            c.doOutput = true
+            c.instanceFollowRedirects = false
+            c.setFixedLengthStreamingMode(UPLOAD_BYTES)
+            c.setRequestProperty("Connection", "close")
+            c.setRequestProperty("Content-Type", "application/octet-stream")
+            c.outputStream.use { it.write(ByteArray(UPLOAD_BYTES)) }
+            c.responseCode // любой код = данные дошли
+            true
+        } catch (e: IOException) {
+            Log.w("SiteChecker", "Upload failed for ${url.host}: ${e.message}")
+            false
+        } finally {
+            c?.disconnect()
+        }
     }
 }

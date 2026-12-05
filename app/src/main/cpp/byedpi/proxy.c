@@ -1,6 +1,7 @@
 #include "proxy.h"
 
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <signal.h>
 #include <assert.h>
@@ -16,7 +17,10 @@
 #ifdef _WIN32
 #include <winsock2.h>
     #include <ws2tcpip.h>
+    #include <pthread.h>
     #define close(fd) closesocket(fd)
+    #define write(fd, buf, n) send(fd, (const char *)(buf), n, 0)
+    #define read(fd, buf, n) recv(fd, (char *)(buf), n, 0)
     #define SHUT_RDWR SD_BOTH
 #else
 #include <errno.h>
@@ -42,10 +46,9 @@ extern int accept4(int, struct sockaddr *__restrict,
 #endif
 
 
-int server_fd;
-
-/* A4: mutex для общей mempool */
-pthread_mutex_t g_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+/* -1, а не 0: иначе force-close до первого запуска мог бы сделать
+   shutdown() по stdin. */
+int server_fd = -1;
 
 /* A4: worker'ы */
 #define MAX_WORKERS 32
@@ -53,21 +56,158 @@ static int g_listen_fds[MAX_WORKERS];
 static int g_wake_fds[MAX_WORKERS];
 static int g_worker_count = 0;
 
+/* Доступ к server_fd идёт из JNI-потоков (stop/force-close) и из
+   воркера. Держим его под мьютексом, чтобы не закрыть уже
+   переиспользованный дескриптор и не потерять остановку, пока сокет
+   ещё не создан. */
+static pthread_mutex_t g_server_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_stop_requested = 0;
+
+void reset_server_fd(void)
+{
+    pthread_mutex_lock(&g_server_lock);
+    server_fd = -1;
+    g_stop_requested = 0;
+    pthread_mutex_unlock(&g_server_lock);
+}
+
+void set_server_fd(int fd)
+{
+    int stop;
+    pthread_mutex_lock(&g_server_lock);
+    server_fd = fd;
+    stop = g_stop_requested;
+    pthread_mutex_unlock(&g_server_lock);
+    if (stop && fd >= 0) shutdown(fd, SHUT_RDWR);
+}
+
+int peek_server_fd(void)
+{
+    int fd;
+    pthread_mutex_lock(&g_server_lock);
+    fd = server_fd;
+    pthread_mutex_unlock(&g_server_lock);
+    return fd;
+}
+
+int take_server_fd(void)
+{
+    int fd;
+    pthread_mutex_lock(&g_server_lock);
+    fd = server_fd;
+    server_fd = -1;
+    pthread_mutex_unlock(&g_server_lock);
+    return fd;
+}
+
+void request_server_stop(void)
+{
+    int fd, workers;
+    pthread_mutex_lock(&g_server_lock);
+    g_stop_requested = 1;
+    fd = server_fd;
+    workers = g_worker_count;
+    pthread_mutex_unlock(&g_server_lock);
+
+    if (workers > 0) {
+        /* multi-worker: shutdown() одного listen-сокета разбудит только
+           свой epoll, поэтому будим каждый воркер через eventfd. */
+        for (int i = 0; i < workers; i++) {
+            uint64_t v = 1;
+            ssize_t r = write(g_wake_fds[i], &v, sizeof(v));
+            (void)r;
+        }
+    } else if (fd >= 0) {
+        shutdown(fd, SHUT_RDWR);
+    }
+}
+
+static void set_worker_count(int n)
+{
+    pthread_mutex_lock(&g_server_lock);
+    g_worker_count = n;
+    pthread_mutex_unlock(&g_server_lock);
+}
+
+void clear_server_fd(void)
+{
+    /* Вызывается, когда цикл событий завершился и воркер уже закрыл
+       (или вот-вот закроет) слушающий сокет. Обнуляем, чтобы JNI
+       force-close не сделал shutdown() по уже закрытому/переиспользо-
+       ванному дескриптору. Флаг остановки здесь не трогаем. */
+    pthread_mutex_lock(&g_server_lock);
+    server_fd = -1;
+    pthread_mutex_unlock(&g_server_lock);
+}
+
+/* A4: mutex для общей mempool */
+pthread_mutex_t g_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static void on_cancel(int sig)
 {
     (void)sig;
-    /* async-signal-safe: только write() */
-    for (int i = 0; i < g_worker_count; i++) {
-        uint64_t v = 1;
-        ssize_t r = write(g_wake_fds[i], &v, sizeof(v));
-        (void)r;
+    if (g_worker_count > 0) {
+        /* multi-worker (Linux): будим воркеры через eventfd. */
+        for (int i = 0; i < g_worker_count; i++) {
+            uint64_t v = 1;
+            ssize_t r = write(g_wake_fds[i], &v, sizeof(v));
+            (void)r;
+        }
+    } else if (server_fd >= 0) {
+        /* single-worker: shutdown() разбудит epoll/poll, accept()
+           вернёт ошибку и цикл событий завершится. */
+        shutdown(server_fd, SHUT_RDWR);
     }
 }
 
-void dump_all_cache(void);
+static volatile sig_atomic_t g_dump_requested = 0;
 
-static void on_hup(int sig) { (void)sig; dump_all_cache(); }
+static void on_hup(int sig)
+{
+    (void)sig;
+    /* dump_all_cache() использует fopen/LOG/malloc и не является
+       async-signal-safe. Выполним его из цикла событий. */
+    g_dump_requested = 1;
+}
+
+int take_dump_request(void)
+{
+    int r = g_dump_requested;
+    g_dump_requested = 0;
+    return r;
+}
+
+
+/* При EMFILE освобождаем зарезервированные дескрипторы, принимаем
+   и сразу закрываем одно ожидающее соединение, затем резервируем новый. */
+static int accept_close(struct poolhd *pool, int fd)
+{
+    #ifndef _WIN32
+    for (size_t i = 0; i < RFD_COUNT; i++) {
+        if (pool->res_fds[i] > 0) {
+            close(pool->res_fds[i]);
+            pool->res_fds[i] = 0;
+        }
+    }
+    int failed = 0;
+    if (fd > 0) {
+        int c = accept(fd, 0, 0);
+        if (c > 0) {
+            close(c);
+        } else {
+            int e = get_e();
+            if (e != EAGAIN && e != EWOULDBLOCK) failed = -1;
+        }
+    }
+    /* Резерв восстанавливаем в любом случае: иначе после ошибки accept()
+       следующие EMFILE останутся без запасных дескрипторов. */
+    for (size_t i = 0; i < RFD_COUNT; i++) {
+        pool->res_fds[i] = dup(0);
+    }
+    if (failed) return -1;
+    #endif
+    return 0;
+}
 
 
 void map_fix(union sockaddr_u *addr, char f6)
@@ -300,12 +440,54 @@ int s5_set_addr(char *buffer, size_t n,
 }
 
 
+/* Для CONNECT целевой хост и порт берём из request-line (RFC 9110 9.3.6),
+   Host-заголовок остаётся запасным вариантом. */
+static int connect_target(
+        const char *buff, size_t n, char **hs, uint16_t *port)
+{
+    const char *end = buff + n, *host = buff + 8;
+
+    if (n < 10 || memcmp(buff, "CONNECT ", 8)) {
+        return 0;
+    }
+    const char *t_end = memchr(host, ' ', end - host);
+    if (!t_end) {
+        return 0;
+    }
+    const char *colon = t_end;
+    while (--colon > host && *colon >= '0' && *colon <= '9');
+
+    if (*colon != ':' || colon + 1 == t_end) {
+        return 0;
+    }
+    char *e;
+    long i = strtol(colon + 1, &e, 10);
+    if (i <= 0 || i > 0xffff || e != t_end) {
+        return 0;
+    }
+    const char *h_end = colon;
+    if (*host == '[') {
+        if (h_end - host < 2 || h_end[-1] != ']') {
+            return 0;
+        }
+        host++;
+        h_end--;
+    }
+    *hs = (char *)host;
+    *port = i;
+    return h_end - host;
+}
+
+
 static int http_get_addr(
         const char *buff, size_t n, union sockaddr_u *dst)
 {
     char *host = 0;
     uint16_t port = 0;
-    int host_len = parse_http(buff, n, &host, &port);
+    int host_len = connect_target(buff, n, &host, &port);
+    if (!host_len) {
+        host_len = parse_http(buff, n, &host, &port);
+    }
 
     if (host_len < 3 || host_len > 255) return -1;
     if (resolve(host, host_len, dst, SOCK_STREAM)) {
@@ -386,6 +568,34 @@ static void stat_addr(const union sockaddr_u *dst, char *out, size_t cap)
 }
 
 
+static void apply_wssize(int sfd)
+{
+    if (params.wssize <= 0) return;
+
+    int wssize = params.wssize;
+#ifdef TCP_WINDOW_CLAMP
+    /* TCP_WINDOW_CLAMP есть только в Linux. На Windows (MinGW) номер 10
+       занят TCP_TIMESTAMPS, поэтому подставлять его нельзя. */
+    if (setsockopt(sfd, IPPROTO_TCP, TCP_WINDOW_CLAMP,
+                   (char *)&wssize, sizeof(wssize)) < 0) {
+        uniperror("setsockopt TCP_WINDOW_CLAMP");
+    }
+#endif
+
+    /* Окно задаётся через SO_RCVBUF всегда, когда wssize > 0, а не только
+       при wsscale > 0: иначе на платформах без TCP_WINDOW_CLAMP опция
+       не применяется вообще. */
+    int rcvbuf = wssize;
+    if (params.wsscale > 0) {
+        rcvbuf = wssize << params.wsscale;
+    }
+    if (setsockopt(sfd, SOL_SOCKET, SO_RCVBUF,
+                   (char *)&rcvbuf, sizeof(rcvbuf)) < 0) {
+        uniperror("setsockopt SO_RCVBUF");
+    }
+}
+
+
 int create_conn(struct poolhd *pool,
                 struct eval *val, const union sockaddr_u *dst, evcb_t next)
 {
@@ -393,6 +603,8 @@ int create_conn(struct poolhd *pool,
     char stat_dst[CONN_STATS_ADDR_MAX] = {0};
     int sfd = remote_sock(&addr, SOCK_STREAM);
     if (sfd < 0) return -1;
+
+    apply_wssize(sfd);
 
 #ifdef __linux__
     int syn_count = 1;
@@ -426,9 +638,8 @@ int create_conn(struct poolhd *pool,
         LOG(LOG_S, "conn: fd=%d host=%.*s -> %s\n",
             sfd, val->host_len, val->host, val->log_addr);
     } else if (LOG_ENABLED) {
-        INIT_ADDR_STR((*dst));
         LOG(LOG_S, "conn: fd=%d -> %s:%d\n",
-            sfd, ADDR_STR, ntohs(dst->in.sin_port));
+            sfd, straddr(*dst).s, ntohs(dst->in.sin_port));
     }
 
     int status = connect(sfd, &addr.sa, SA_SIZE(&addr));
@@ -436,7 +647,9 @@ int create_conn(struct poolhd *pool,
         LOG(LOG_S, "TFO supported!\n");
     }
     if (status < 0 && get_e() != EINPROGRESS && get_e() != EAGAIN) {
-        uniperror("connect"); close(sfd); return -1;
+        LOG(LOG_E, "connect: %s (addr=%s)\n",
+            strerr(get_e()).s, straddr(addr).s);
+        close(sfd); return -1;
     }
     struct eval *pair = add_event(pool, next, sfd, POLLOUT);
     if (!pair) { close(sfd); return -1; }
@@ -492,9 +705,8 @@ static int udp_associate(struct poolhd *pool,
     if (!client) { del_event(pool, pair); close(cfd); return -1; }
 
     if (LOG_ENABLED) {
-        INIT_ADDR_STR((*dst));
         LOG(LOG_S, "udp associate: fds=%d,%d,%d dst=%s:%d\n",
-            ufd, cfd, val->fd, ADDR_STR, ntohs(dst->in.sin_port));
+            ufd, cfd, val->fd, straddr(*dst).s, ntohs(dst->in.sin_port));
     }
     val->cb = &on_ignore;
     val->pair = client;
@@ -584,8 +796,15 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
         int c = accept(val->fd, &client.sa, &len);
 #endif
         if (c < 0) {
-            if (get_e() == EAGAIN || get_e() == EINPROGRESS) break;
+            int e = get_e();
+            if (e == EAGAIN || e == EINPROGRESS) {
+                break;
+            }
             uniperror("accept");
+            if (e == EMFILE
+                && accept_close(pool, val->fd) > -1) {
+                break;
+            }
             pool->brk = 1;
             return -1;
         }
@@ -638,12 +857,14 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
     bool wait = false;
     struct eval *pair = val->pair;
 
-    if (etype == POLLTIMEOUT && !pair->buff && val->round_count) {
-        LOG(LOG_S, "timeout (%d) fd=%d\n", val->to_count, val->fd);
+    if (etype == POLLTIMEOUT && val->tv_type == TV_TIMEOUT) {
+        LOG(LOG_S, "timeout (%d) (fd=%d, addr=%s)\n",
+            val->to_count, val->fd, straddr(val->addr).s);
         conn_stats_error(val->stat_id, CONN_STATE_TIMEOUT, "таймаут");
         return on_timeout(pool, val);
     }
     if (etype & POLLOUT || etype == POLLTIMEOUT) {
+        LOG(LOG_L, "pollout (fd=%d)\n", val->fd);
         val = pair;
         pair = val->pair;
     }
@@ -964,11 +1185,14 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
             uniperror("getsockopt SO_ERROR");
             return -1;
         }
+        LOG(LOG_E, "connect: %s (addr=%s)\n",
+            strerr(error).s, straddr(val->addr).s);
         if (!error) error = ECONNREFUSED;
         switch (error) {
             case ECONNRESET:
             case ECONNREFUSED:
             case ETIMEDOUT:
+            case EHOSTUNREACH:
                 if (on_connerr(pool, val) == 0) return 0;
         }
     } else {
@@ -1067,16 +1291,22 @@ static void *worker_main(void *arg)
     struct poolhd *pool = init_pool(params.max_open * 2 + 1);
     if (!pool) {
         close(wa->listen_fd);
+        close(wa->wake_fd);
         return 0;
     }
+    accept_close(pool, 0);
     if (!add_event(pool, &on_accept, wa->listen_fd, POLLIN)) {
+        /* fd в пул не попал — закрываем сами; wake тоже наш. */
         destroy_pool(pool);
         close(wa->listen_fd);
+        close(wa->wake_fd);
         return 0;
     }
     if (!add_event(pool, &on_wake, wa->wake_fd, POLLIN)) {
+        /* destroy_pool закроет listen_fd (он уже в пуле),
+           а wake_fd не добавлен — закрываем отдельно. */
         destroy_pool(pool);
-        close(wa->listen_fd);
+        close(wa->wake_fd);
         return 0;
     }
     loop_event(pool);
@@ -1088,14 +1318,19 @@ static void *worker_main(void *arg)
 
 int start_event_loop(int srvfd)
 {
-    server_fd = srvfd;
+    set_worker_count(0);
+    set_server_fd(srvfd);
     struct poolhd *pool = init_pool(params.max_open * 2 + 1);
     if (!pool) { close(srvfd); return -1; }
+    accept_close(pool, 0);
     if (!add_event(pool, &on_accept, srvfd, POLLIN)) {
         destroy_pool(pool); close(srvfd); return -1;
     }
     loop_event(pool);
     LOG(LOG_S, "exit\n");
+    /* Сокет закрывается в destroy_pool(); до этого обнуляем ссылку,
+       чтобы JNI не сделал shutdown() по устаревшему fd. */
+    clear_server_fd();
     destroy_pool(pool);
     return 0;
 }
@@ -1103,6 +1338,8 @@ int start_event_loop(int srvfd)
 
 int run(const union sockaddr_u *srv)
 {
+    set_worker_count(0);
+
 #ifdef SIGPIPE
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         uniperror("signal SIGPIPE!");
@@ -1129,18 +1366,25 @@ int run(const union sockaddr_u *srv)
         for (int i = 0; i < N; i++) {
             g_listen_fds[i] = listen_socket(srv);
             if (g_listen_fds[i] < 0) {
-                for (int j = 0; j < i; j++) close(g_listen_fds[j]);
+                for (int j = 0; j < i; j++) {
+                    close(g_listen_fds[j]);
+                    close(g_wake_fds[j]);
+                }
                 return -1;
             }
             g_wake_fds[i] = eventfd(0, EFD_NONBLOCK);
             if (g_wake_fds[i] < 0) {
                 uniperror("eventfd");
+                for (int j = 0; j < i; j++) close(g_wake_fds[j]);
                 for (int j = 0; j <= i; j++) close(g_listen_fds[j]);
                 return -1;
             }
         }
-        g_worker_count = N;
-        server_fd = g_listen_fds[0];
+        set_server_fd(g_listen_fds[0]);
+        /* Счётчик ставим до запуска потоков: stop, пришедший во время
+           старта, запишет wake во все eventfd, и опоздавший воркер
+           сразу увидит флаг и выйдет. */
+        set_worker_count(N);
 
         pthread_t tids[MAX_WORKERS];
         struct worker_arg args[MAX_WORKERS];
@@ -1163,10 +1407,15 @@ int run(const union sockaddr_u *srv)
         for (int i = 1; i <= spawned; i++) {
             pthread_join(tids[i], NULL);
         }
-        for (int i = 0; i < N; i++) {
+        /* Запущенные воркеры закрыли свои fd в destroy_pool(); здесь
+           закрываем только те, для которых pthread_create() не успел
+           (иначе — двойной close и риск закрыть чужой дескриптор). */
+        for (int i = spawned + 1; i < N; i++) {
             close(g_listen_fds[i]);
             close(g_wake_fds[i]);
         }
+        set_worker_count(0);
+        clear_server_fd();
         return 0;
     }
 #endif

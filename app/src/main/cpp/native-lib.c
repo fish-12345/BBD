@@ -1,29 +1,59 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <unistd.h>
-#include <sys/socket.h>
 #include <jni.h>
 #include <getopt.h>
+#include <pthread.h>
 
 #include "byedpi/log.h"
 #include "byedpi/error.h"
 #include "byedpi/conn_stats.h"
+#include "byedpi/proxy.h"
 #include "main.h"
 
-extern int server_fd;
-static int g_proxy_running = 0;
+/* 0 — прокси не запущен, 1 — работает, 2 — запрошена остановка.
+   Состояние меняется из разных Java-потоков, поэтому под мьютексом. */
+enum { PROXY_IDLE = 0, PROXY_RUNNING = 1, PROXY_STOPPING = 2 };
 
-void clear_params(char *line, char **argv) {
-    (void)line;
-    (void)argv;
+static pthread_mutex_t g_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_proxy_state = PROXY_IDLE;
+
+static int proxy_state_try_start(void)
+{
+    int ok = 0;
+    pthread_mutex_lock(&g_state_lock);
+    if (g_proxy_state == PROXY_IDLE) {
+        g_proxy_state = PROXY_RUNNING;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_state_lock);
+    return ok;
+}
+
+static void proxy_state_finish(void)
+{
+    pthread_mutex_lock(&g_state_lock);
+    g_proxy_state = PROXY_IDLE;
+    pthread_mutex_unlock(&g_state_lock);
+}
+
+static int proxy_state_request_stop(void)
+{
+    int ok = 0;
+    pthread_mutex_lock(&g_state_lock);
+    if (g_proxy_state == PROXY_RUNNING) {
+        g_proxy_state = PROXY_STOPPING;
+        ok = 1;
+    }
+    pthread_mutex_unlock(&g_state_lock);
+    return ok;
 }
 
 JNIEXPORT jint JNICALL
 Java_io_github_romanvht_byedpi_core_ByeDpiProxy_jniStartProxy(
         JNIEnv *env, __attribute__((unused)) jobject thiz, jobjectArray args)
 {
-    if (g_proxy_running) {
+    if (!proxy_state_try_start()) {
         LOG(LOG_S, "proxy already running");
         return -1;
     }
@@ -34,6 +64,7 @@ Java_io_github_romanvht_byedpi_core_ByeDpiProxy_jniStartProxy(
     char **argv = calloc(argc + 1, sizeof(char *));
     if (!argv) {
         LOG(LOG_S, "failed to allocate memory for argv");
+        proxy_state_finish();
         return -1;
     }
 
@@ -54,18 +85,21 @@ Java_io_github_romanvht_byedpi_core_ByeDpiProxy_jniStartProxy(
 
     LOG(LOG_S, "starting proxy with %d args", argc);
 
-    clear_params(NULL, NULL);
+    /* Настоящий clearParams() из main.c: освобождает состояние
+       предыдущего запуска и возвращает params к значениям по умолчанию. */
+    clearParams(NULL, NULL);
+    reset_server_fd();
 
     log_init();
     conn_stats_reset();
 
-    g_proxy_running = 1;
-    optind = 1;
+    /* optind = 0 (а не 1) полностью сбрасывает состояние getopt. */
+    optind = 0;
 
     int result = main(argc, argv);
 
     LOG(LOG_S, "proxy return code %d", result);
-    g_proxy_running = 0;
+    proxy_state_finish();
 
     for (int i = 0; i < argc; i++) free(argv[i]);
     free(argv);
@@ -78,13 +112,14 @@ Java_io_github_romanvht_byedpi_core_ByeDpiProxy_jniStopProxy(__attribute__((unus
 {
     LOG(LOG_S, "send shutdown to proxy");
 
-    if (!g_proxy_running) {
+    if (!proxy_state_request_stop()) {
         LOG(LOG_S, "proxy is not running");
         return -1;
     }
 
-    shutdown(server_fd, SHUT_RDWR);
-    g_proxy_running = 0;
+    /* Если listen-сокет ещё не создан, флаг сохранится и set_server_fd()
+       вызовет shutdown() сразу после bind/listen. */
+    request_server_stop();
 
     return 0;
 }
@@ -157,12 +192,14 @@ Java_io_github_romanvht_byedpi_core_ByeDpiProxy_jniForceClose(
         __attribute__((unused)) JNIEnv *env,
         __attribute__((unused)) jclass clazz)
 {
-    LOG(LOG_S, "closing server socket (fd: %d)", server_fd);
-    if (close(server_fd) == -1) {
-        LOG(LOG_S, "failed to close server socket (fd: %d)", server_fd);
-        return -1;
-    }
-    LOG(LOG_S, "proxy socket force close");
-    g_proxy_running = 0;
+    LOG(LOG_S, "force closing proxy");
+
+    proxy_state_request_stop();
+
+    /* В single-worker это shutdown(listen), в multi-worker — wake
+       каждого воркера через eventfd. Дескриптор закрывает сам воркер
+       в destroy_pool(); здесь его не трогаем, иначе возможен двойной
+       close() и закрытие уже переиспользованного fd. */
+    request_server_stop();
     return 0;
 }

@@ -30,6 +30,8 @@ data class UISettings(
     val udpFakeCount: Int = 1,
     val dropSack: Boolean = false,
     val fakeOffset: Int = 0,
+    val wssize: Int = 0,
+    val wsscale: Int = 0,
 ) {
     enum class DesyncMethod {
         None, Split, Disorder, Fake, OOB, DISOOB;
@@ -96,6 +98,8 @@ data class UISettings(
                 udpFakeCount = dataStore.get("byedpi_udp_fake_count", "1").toIntOrNull() ?: 1,
                 dropSack = dataStore.get("byedpi_drop_sack", false),
                 fakeOffset = dataStore.get("byedpi_fake_offset", "0").toIntOrNull() ?: 0,
+                wssize = dataStore.get("byedpi_wssize", "0").toIntOrNull() ?: 0,
+                wsscale = dataStore.get("byedpi_wsscale", "0").toIntOrNull() ?: 0,
                 hostsMode = hostsMode,
                 hosts = hosts,
             )

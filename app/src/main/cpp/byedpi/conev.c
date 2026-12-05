@@ -6,6 +6,11 @@
 #include "error.h"
 #include "conn_stats.h"
 
+/* Реализованы в main.c / proxy.c. Вызов из цикла событий, а не из
+   обработчика сигнала: dump_all_cache() не async-signal-safe. */
+void dump_all_cache(void);
+int take_dump_request(void);
+
 
 struct poolhd *init_pool(int count)
 {
@@ -246,6 +251,17 @@ void destroy_pool(struct poolhd *pool)
         struct eval *val = pool->links[0];
         del_event(pool, val);
     }
+#ifndef _WIN32
+    /* Резервные дескрипторы (RFD_COUNT штук) иначе утекают на каждом
+       цикле воркера: accept_close() дублирует fd, а destroy_pool()
+       их не закрывал. */
+    for (size_t i = 0; i < RFD_COUNT; i++) {
+        if (pool->res_fds[i] > 0) {
+            close(pool->res_fds[i]);
+            pool->res_fds[i] = 0;
+        }
+    }
+#endif
     free(pool->items);
     free(pool->links);
     free(pool->pevents);
@@ -349,13 +365,18 @@ static long time_ms(void)
 }
 
 
-void set_timer(struct poolhd *pool, struct eval *val, long ms)
+void set_timer(struct poolhd *pool, struct eval *val, long ms, short type)
 {
     if (val->tv_ms) {
+        /* Таймер уже стоит: не продлеваем его, но тип должен
+           соответствовать последнему запросу, иначе обработчик
+           увидит устаревший TV_DELAY/TV_TIMEOUT. */
+        val->tv_type = type;
         return;
     }
     struct eval *next = 0, *prev = pool->tv_end;
     val->tv_ms = time_ms() + ms;
+    val->tv_type = type;
 
     while (prev && prev->tv_ms >= val->tv_ms) {
         next = prev;
@@ -412,6 +433,9 @@ void loop_event(struct poolhd *pool)
     int i = -1, etype = -1;
 
     while (!pool->brk) {
+        if (take_dump_request()) {
+            dump_all_cache();
+        }
         struct eval *val = next_event_tv(pool, &i, &etype);
         if (!val) {
             if (get_e() == EINTR)

@@ -110,4 +110,12 @@ int start_event_loop(int srvfd);
 
 int run(const union sockaddr_u *srv);
 
+/* Потокобезопасный доступ к слушающему сокету для JNI-остановки. */
+void reset_server_fd(void);
+void set_server_fd(int fd);
+int peek_server_fd(void);
+int take_server_fd(void);
+void request_server_stop(void);
+void clear_server_fd(void);
+
 #endif

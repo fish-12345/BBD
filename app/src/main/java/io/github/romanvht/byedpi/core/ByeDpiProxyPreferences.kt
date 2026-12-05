@@ -147,6 +147,10 @@ class ByeDpiProxyUIPreferences(val settings: UISettings = UISettings()) : ByeDpi
 
             if (settings.tcpFastOpen) args.add("-F")
             if (settings.dropSack) args.add("-Y")
+            if (settings.wssize > 0) {
+                val wsArg = if (settings.wsscale > 0) "${settings.wssize}:${settings.wsscale}" else settings.wssize.toString()
+                args.add("--wssize=$wsArg")
+            }
 
             args.add("-An")
 

@@ -13,6 +13,15 @@
 
 #include "fastrand.h"
 
+/* GCC-атрибут nonstring не известен clang из NDK (и MSVC). Без него
+   компилятор может предупреждать о нестроковом массиве, но это не
+   ошибка; для clang просто не используем атрибут. */
+#if defined(__GNUC__) && !defined(__clang__)
+#define ATTR_NONSTRING __attribute__((nonstring))
+#else
+#define ATTR_NONSTRING
+#endif
+
 
 char tls_data[517] = {
     "\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03\x03\x5f"
@@ -44,7 +53,7 @@ char tls_data[517] = {
     "\x4b\xfb\x0e\x00\x15\x00\xac\x00\x00\x00\x00\x00\x00"
 };
 
-char http_data[43] __attribute__((nonstring)) = {
+char http_data[43] ATTR_NONSTRING = {
         "GET / HTTP/1.1\r\n"
         "Host: www.wikipedia.org\r\n\r\n"
 };

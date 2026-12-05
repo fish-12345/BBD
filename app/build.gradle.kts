@@ -7,11 +7,15 @@ kotlin {
     jvmToolchain(25)
 }
 
-val abis = setOf("arm64-v8a", "x86")
+val abis = setOf("arm64-v8a")
 
 android {
     namespace = "io.github.romanvht.byedpi"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "io.github.romanvht.byedpi"
@@ -115,13 +119,6 @@ val buildHevSocks = tasks.register<Exec>("buildHevSocks") {
     inputs.file(layout.projectDirectory.file("build.gradle.kts"))
         .withPropertyName("buildScript")
         .withPathSensitivity(PathSensitivity.RELATIVE)
-
-    inputs.property("abis", "arm64-v8a x86")
-
-    outputs.file(layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"))
-        .withPropertyName("hevSoArm64")
-    outputs.file(layout.projectDirectory.file("src/main/jniLibs/x86/libhev-socks5-tunnel.so"))
-        .withPropertyName("hevSoX86")
 
     commandLine(
         "wsl.exe",

@@ -475,7 +475,7 @@ class MainActivity : ComponentActivity() {
             val dataStore = getDataStore()
             var updated = false
             if (strategy != null && strategy != dataStore.get("byedpi_cmd_args", "")) {
-                dataStore.setAsync("byedpi_cmd_args", strategy)
+                dataStore.setBlocking("byedpi_cmd_args", strategy)
                 updated = true
             }
 

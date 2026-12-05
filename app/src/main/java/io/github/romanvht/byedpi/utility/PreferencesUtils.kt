@@ -99,6 +99,8 @@ class UIPreferences(private val dataStore: DataStoreManager) {
     var tlsRecPosition by dataStore.pref("byedpi_tlsrec_position", "0")
     var tlsRecAtSni by dataStore.pref("byedpi_tlsrec_at_sni", false)
     var udpFakeCount by dataStore.pref("byedpi_udp_fake_count", "1")
+    var wssize by dataStore.pref("byedpi_wssize", "0")
+    var wsscale by dataStore.pref("byedpi_wsscale", "0")
 }
 
 // Extension to get DataStore based proxy ip and port

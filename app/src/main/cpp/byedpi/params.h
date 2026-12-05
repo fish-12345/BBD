@@ -122,6 +122,8 @@ struct desync_params {
     uint16_t pf[2];
     int rounds[2];
 
+    bool rst;
+
     uint16_t out_type;
     union sockaddr_u out_addr;
 
@@ -130,6 +132,7 @@ struct desync_params {
     uint64_t bit;
     int fail_count;
     int pri;
+    int calls;
     const char *str;
     long cache_ttl;
     const char *cache_file;
@@ -173,6 +176,9 @@ struct params {
     bool daemonize;
     const char *pid_file;
     int pid_fd;
+
+    int wssize;
+    int wsscale;
 };
 
 extern struct params params;

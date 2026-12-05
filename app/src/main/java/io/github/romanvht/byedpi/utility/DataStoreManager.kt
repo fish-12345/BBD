@@ -67,6 +67,14 @@ class DataStoreManager(context: Context) {
 
     suspend fun <T : Any> set(keyName: String, value: T) {
         dataStore.edit { it[keyFor(keyName, value)] = value }
+        // Держим кэш согласованным сразу после записи: иначе get() может
+        // вернуть старое значение, пока коллектор ещё не проснулся.
+        _cachedPreferences = dataStore.data.first()
+    }
+
+    /** Синхронная запись: нужна, когда значение читается сразу после set(). */
+    fun <T : Any> setBlocking(keyName: String, value: T) {
+        runBlocking { set(keyName, value) }
     }
 
     fun <T : Any> setAsync(keyName: String, value: T) {

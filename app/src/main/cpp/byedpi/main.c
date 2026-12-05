@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
 
 #define DAEMON
 #else
@@ -44,7 +45,10 @@ struct packet fake_tls = {
 };
 
 
-struct params params = {
+/* Единственный источник значений по умолчанию. Копия этого объекта
+   восстанавливается в clearParams(), поэтому повторный запуск прокси
+   (например, после остановки VPN) начинается с чистого состояния. */
+static const struct params params_default = {
         .await_int = 10,
 
         .ipv6 = 1,
@@ -62,11 +66,13 @@ struct params params = {
         .debug = 0
 };
 
+struct params params;
+
 
 static const char help_text[] = {
         "    -i, --ip, <ip>            Listening IP, default 0.0.0.0\n"
         "    -p, --port <num>          Listening port, default 1080\n"
-        "    -t, --threads <n>         Number of worker threads, default 1\n"
+        "    -k, --threads <n>         Number of worker threads, default 1\n"
         #ifdef DAEMON
         "    -D, --daemon              Daemonize\n"
         "    -w, --pidfile <filename>  Write PID to file\n"
@@ -122,7 +128,8 @@ static const char help_text[] = {
         "    -a, --udp-fake <count>    UDP fakes count, default 0\n"
         #ifdef __linux__
         "    -Y, --drop-sack           Drop packets with SACK extension\n"
-#endif
+        #endif
+        "    -z, --wssize <s[:sc]>     Clamp TCP window size (e.g. 128 or 128:1)\n"
 };
 
 
@@ -138,15 +145,16 @@ const struct option options[] = {
         {"version",       0, 0, 'v'},
         {"ip",            1, 0, 'i'},
         {"port",          1, 0, 'p'},
-        {"threads",       1, 0, '#'},   /* NEW: -# как короткий? Нет.
-                                           В getopt_long короткая опция идёт в val.
-                                           Используем отдельный символ. */
+        /* '#' занят --comment, поэтому число воркеров — 'k'
+           (в README: -k / --threads). */
+        {"threads",       1, 0, 'k'},
 #ifdef __linux__
         {"transparent",   0, 0, 'E'},
 #endif
         {"conn-ip",       1, 0, 'I'},
         {"buf-size",      1, 0, 'b'},
         {"max-conn",      1, 0, 'c'},
+        {"wssize",        1, 0, 'z'},
         {"debug",         1, 0, 'x'},
 
 #ifdef TCP_FASTOPEN_CONNECT
@@ -193,6 +201,7 @@ const struct option options[] = {
 #endif
         {"ipset",         1, 0, 'j'},
         {"connect-to",    1, 0, 'C'},
+        {"rst",           0, 0, '0'},
         {"comment",       1, 0, '#'},
         {"cache-merge",   1, 0, '/'},
         {0}
@@ -528,6 +537,10 @@ void *add(void **root, int *n, size_t ss)
 
 static struct desync_params *add_group(struct desync_params *prev)
 {
+    /* id используется как номер бита в uint64_t-маске. Больше 64 групп
+       не помещается, а сдвиг на 64 и более — неопределённое поведение. */
+    if (params.dp_n >= (int)(sizeof(uint64_t) * 8)) return 0;
+
     struct desync_params *dp = calloc(1, sizeof(*prev));
     if (!dp) return 0;
     if (prev) {
@@ -535,7 +548,7 @@ static struct desync_params *add_group(struct desync_params *prev)
         prev->next = dp;
     }
     dp->id = params.dp_n;
-    dp->bit = 1 << dp->id;
+    dp->bit = 1ULL << dp->id;
     dp->str = "";
 
     params.dp_n++;
@@ -583,6 +596,8 @@ void clearParams(char *line, char **argv)
     for (int i = 0; i < params.need_free_n; i++) {
         free(params.need_free[i]);
     }
+    free(params.need_free);
+    params.need_free = 0;
     params.need_free_n = 0;
 
     struct desync_params *dp = params.dp;
@@ -600,6 +615,11 @@ void clearParams(char *line, char **argv)
         free(t);
     }
     params.dp = 0;
+
+    /* Возвращаем все поля к значениям по умолчанию: dp_n, dp_full_mask,
+       mode, laddr, need_free и т.д. Без этого второй запуск стартует
+       с состоянием предыдущего и find_dp() может зациклиться. */
+    params = params_default;
 }
 
 
@@ -1035,6 +1055,25 @@ int parse_args(int argc, char **argv)
             case 'Y': dp->drop_sack = 1; break;
             case 'Z': params.wait_send = 1; break;
             case 'W': params.await_int = atoi(optarg); break;
+            case 'z': {
+                char *colon = strchr(optarg, ':');
+                if (colon) {
+                    *colon = '\0';
+                    params.wssize = (int)strtol(optarg, &end, 0);
+                    if (*end || params.wssize < 0) invalid = 1;
+                    params.wsscale = (int)strtol(colon + 1, &end, 0);
+                    if (*end || params.wsscale < 0) invalid = 1;
+                } else {
+                    params.wssize = (int)strtol(optarg, &end, 0);
+                    if (*end || params.wssize < 0) invalid = 1;
+                    params.wsscale = 0;
+                }
+                break;
+            }
+
+            case '0':
+                dp->rst = 1;
+                break;
 
             case 'C':
                 dp->out_type = get_addr_scheme(optarg, &dp->out_addr);
@@ -1078,8 +1117,8 @@ int parse_args(int argc, char **argv)
 void dump_all_cache(void)
 {
     for (struct desync_params *dp = params.dp; dp; dp = dp->next) {
-        LOG(LOG_S, "group: %d (%s), triggered: %d, pri: %d\n",
-            dp->id, dp->str, dp->fail_count, dp->pri);
+        LOG(LOG_S, "group: %d (%s), triggered: %d, pri: %d, calls: %d\n",
+            dp->id, dp->str, dp->fail_count, dp->pri, dp->calls);
         if (dp->cache_file) {
             if (!strcmp(dp->cache_file, "-")) {
                 dump_cache(params.mempool, stdout, dp);
@@ -1110,12 +1149,30 @@ int init(void)
         return -1;
     }
 #endif
+    #ifndef _WIN32
+    struct rlimit r = { 0 };
+    rlim_t mc = params.max_open * 3 + 10;
+
+    if (getrlimit(RLIMIT_NOFILE, &r) < 0) {
+        uniperror("getrlimit");
+    }
+    else if (r.rlim_cur < mc) {
+        r.rlim_cur = r.rlim_max < mc ? r.rlim_max : mc;
+
+        if (setrlimit(RLIMIT_NOFILE, &r) < 0) {
+            uniperror("setrlimit");
+        }
+    }
+    #endif
     return 0;
 }
 
 
 int main(int argc, char **argv)
 {
+    /* Чистое состояние на каждый запуск (CLI или JNI). */
+    params = params_default;
+
 #ifdef _WIN32
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa)) {
@@ -1152,14 +1209,20 @@ int main(int argc, char **argv)
         }
     }
 
+    /* main() можно вызвать повторно в одном процессе (JNI). getopt
+       хранит позицию в глобальном optind, поэтому без сброса второй
+       запуск молча игнорирует все аргументы. */
+    optind = 0;
+    optarg = 0;
+
     int status = parse_args(argc, argv);
     if (status) {
         clearParams(cmd_line, argv);
         return status - 1;
     }
-    INIT_ADDR_STR(params.laddr);
     LOG(LOG_S, "listen address: %s:%d (workers=%d)\n",
-        ADDR_STR, ntohs(params.laddr.in.sin_port), params.workers);
+        straddr(params.laddr).s, ntohs(params.laddr.in.sin_port),
+        params.workers);
 
     if (init() < 0 || run(&params.laddr) < 0) {
         clearParams(cmd_line, argv);

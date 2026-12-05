@@ -98,6 +98,22 @@ fun UISettingsScreen(
                         onCheckedChange = { viewModel.updateTcpFastOpen(it) },
                         icon = Ico.Speed
                     )
+
+                    EditTextPreference(
+                        title = "TCP Window Size (wssize)",
+                        value = viewModel.wssize,
+                        onValueChange = { viewModel.updateWssize(it) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        icon = Ico.Speed
+                    )
+
+                    EditTextPreference(
+                        title = "TCP Window Scale (wsscale)",
+                        value = viewModel.wsscale,
+                        onValueChange = { viewModel.updateWsscale(it) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        icon = Ico.Speed
+                    )
                 }
             }
 

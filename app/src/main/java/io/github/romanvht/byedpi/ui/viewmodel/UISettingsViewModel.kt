@@ -50,6 +50,8 @@ class UISettingsViewModel(application: Application) : AndroidViewModel(applicati
     val tlsRecPosition by dataStore.composeState(viewModelScope, "byedpi_tlsrec_position", "0")
     val tlsRecAtSni by dataStore.composeState(viewModelScope, "byedpi_tlsrec_at_sni", false)
     val udpFakeCount by dataStore.composeState(viewModelScope, "byedpi_udp_fake_count", "1")
+    val wssize by dataStore.composeState(viewModelScope, "byedpi_wssize", "0")
+    val wsscale by dataStore.composeState(viewModelScope, "byedpi_wsscale", "0")
 
     fun updateMaxConnections(value: String) { uiPrefs.maxConnections = value }
     fun updateBufferSize(value: String) { uiPrefs.bufferSize = value }
@@ -85,4 +87,6 @@ class UISettingsViewModel(application: Application) : AndroidViewModel(applicati
     fun updateTlsRecPosition(value: String) { uiPrefs.tlsRecPosition = value }
     fun updateTlsRecAtSni(value: Boolean) { uiPrefs.tlsRecAtSni = value }
     fun updateUdpFakeCount(value: String) { uiPrefs.udpFakeCount = value }
+    fun updateWssize(value: String) { uiPrefs.wssize = value }
+    fun updateWsscale(value: String) { uiPrefs.wsscale = value }
 }

@@ -2,6 +2,7 @@
 
 #ifdef _WIN32
 #include <ws2tcpip.h>
+#include <pthread.h>
     #ifndef TCP_MAXRT
     #define TCP_MAXRT 5
     #endif
@@ -345,7 +346,6 @@ int on_trigger(int type, struct poolhd *pool, struct eval *val,
 
     bool before_req = !lav->recv_count && !val->recv_count;
     bool can_reconn = ((lav->sq_buff || before_req) && client_alive);
-    INIT_ADDR_STR((val->addr));
 
     struct elem_i *cache = cache_add(&val->addr, &lav->host, lav->host_len);
     if (!cache) return -1;
@@ -377,13 +377,13 @@ int on_trigger(int type, struct poolhd *pool, struct eval *val,
         lav->dp->pri++;
     }
     if (!next) {
-        LOG(LOG_S, "unreach ip: %s\n", ADDR_STR);
+        LOG(LOG_S, "unreach ip: %s\n", straddr(val->addr).s);
         cache->dp_mask = 0;
         cache->detect = 0;
         cache->dp = params.dp;
         return -1;
     }
-    LOG(LOG_S, "save: ip=%s, id=%d\n", ADDR_STR, next->id);
+    LOG(LOG_S, "save: ip=%s, id=%d\n", straddr(val->addr).s, next->id);
 
     cache->dp_mask |= lav->dp_mask;
     cache->detect = lav->detect;
@@ -421,7 +421,7 @@ static int on_fin(struct poolhd *pool, struct eval *val)
 
 int on_timeout(struct poolhd *pool, struct eval *val) {
     if (++val->to_count >= params.to_count_lim) return on_torst(pool, val);
-    set_timer(pool, val, params.ptimeout);
+    set_timer(pool, val, params.ptimeout, TV_TIMEOUT);
     return 0;
 }
 
@@ -496,7 +496,7 @@ static int try_set_tls_timer(struct poolhd *pool,
     if (params.ptimeout) {
         remove_timer(pool, val);
         if (val->tls_rec_pos != val->tls_rec_size) {
-            set_timer(pool, val, params.ptimeout);
+            set_timer(pool, val, params.ptimeout, TV_TIMEOUT);
         }
     }
     return 0;
@@ -533,9 +533,12 @@ static struct desync_params *find_dp(struct eval *client,
         buff = client->buff->data;
         n = client->buff->lock;
     }
-    struct desync_params *dp = client->dp, *init_dp = dp;
+    if (!params.dp || !params.dp_full_mask) return params.dp;
 
-    for (; ; dp = dp->next) {
+    struct desync_params *dp = client->dp, *init_dp = dp;
+    int guard = params.dp_n + 2;
+
+    while (guard-- > 0) {
         if (!dp) dp = params.dp;
         if (client->dp_mask == params.dp_full_mask) break;
         if (!(dp->bit & client->dp_mask)
@@ -549,6 +552,7 @@ static struct desync_params *find_dp(struct eval *client,
             return dp;
         }
         client->dp_mask |= dp->bit;
+        dp = dp->next;
     }
     return 0;
 }
@@ -577,7 +581,7 @@ int connect_hook(struct poolhd *pool, struct eval *val,
     }
     struct desync_params *dp = find_dp(val, 0, 0, dst);
     if (!dp) {
-        LOG(LOG_E, "drop connection\n");
+        LOG(LOG_E, "drop connection (addr=%s)\n", straddr(*dst).s);
         return -1;
     }
     val->dp = dp;
@@ -591,6 +595,10 @@ int connect_hook(struct poolhd *pool, struct eval *val,
         val->addr = *dst;
         eval_set_log_addr(val);
         return 0;
+    }
+    if (dp->rst) {
+        LOG(LOG_S, "drop connection (addr=%s)\n", straddr(*dst).s);
+        return -1;
     }
     if (dp->out_type) {
         int e = create_conn(pool, val, &dp->out_addr,
@@ -630,6 +638,7 @@ static int setup_conn(struct eval *client, const char *buffer, ssize_t n)
     save_hostname(client, buffer, n);
     client->mark = is_tls_chello(buffer, n);
     client->dp = dp;
+    dp->calls++;
 
     if (params.timeout && set_timeout(client->pair->fd, params.timeout)) {
         return -1;
@@ -690,15 +699,20 @@ ssize_t tcp_send_hook(struct poolhd *pool,
         sn = send(remote->fd, buff->data + off, *n - off, 0);
         if (sn < 0 && get_e() == EAGAIN) return 0;
     }
+    else if (params.ptimeout
+             && remote->pair->mark && !remote->recv_count) {
+        set_timer(pool, remote, params.ptimeout, TV_TIMEOUT);
+    }
     if (sn < 0) {
         struct eval *client = remote->pair;
+        int e = get_e();
         LOG(LOG_E, "send error: fd=%d, dst=%s, host=%.*s, err=%s\n",
             remote->fd, remote->log_addr,
             client && client->host ? client->host_len : 0,
             client && client->host ? client->host : "-",
-            strerror(get_e()));
-        conn_stats_error(remote->stat_id, CONN_STATE_ERROR, strerror(get_e()));
-        return handle_err(pool, remote, get_e());
+            strerror(e));
+        conn_stats_error(remote->stat_id, CONN_STATE_ERROR, strerror(e));
+        return handle_err(pool, remote, e);
     }
     remote->pair->round_sent += sn;
     return sn;
@@ -711,11 +725,12 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
     ssize_t n = recv(val->fd, buff->data, buff->size, 0);
     if (n < 1) {
         if (!n) return on_fin(pool, val);
-        if (get_e() == EAGAIN) return 0;
+        int e = get_e();
+        if (e == EAGAIN) return 0;
         LOG(LOG_E, "recv error: fd=%d, addr=%s, err=%s\n",
-            val->fd, val->log_addr, strerror(get_e()));
-        conn_stats_error(val->stat_id, CONN_STATE_ERROR, strerror(get_e()));
-        return handle_err(pool, val, get_e());
+            val->fd, val->log_addr, strerror(e));
+        conn_stats_error(val->stat_id, CONN_STATE_ERROR, strerror(e));
+        return handle_err(pool, val, e);
     }
     val->recv_count += n;
     stat_classify(val, buff->data, n);
@@ -786,9 +801,10 @@ ssize_t udp_hook(struct eval *val,
     if (!check_round(dp->rounds, r)) {
         ssize_t ret = send(val->fd, buffer, n, 0);
         if (ret < 0) {
+            int e = get_e();
             LOG(LOG_E, "udp send error: fd=%d, addr=%s, err=%s\n",
-                val->fd, val->log_addr, strerror(get_e()));
-            conn_stats_error(val->stat_id, CONN_STATE_ERROR, strerror(get_e()));
+                val->fd, val->log_addr, strerror(e));
+            conn_stats_error(val->stat_id, CONN_STATE_ERROR, strerror(e));
         }
         return ret;
     }
